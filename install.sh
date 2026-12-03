@@ -6,24 +6,43 @@ umask 077
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
   accent=$'\033[1;36m'
   green=$'\033[1;32m'
+  bold=$'\033[1m'
   reset=$'\033[0m'
 else
-  accent='' green='' reset=''
+  accent='' green='' bold='' reset=''
 fi
 
+rule='──────────────────────────────────────────────────────────'
+
+banner() {
+  printf '\n%s%s\n' "$accent" "$rule"
+  cat <<'BANNER'
+          .----.
+       .--'    '--.
+      /            \
+     +--------------+
+     |    SELLBOT   |
+     +--------------+
+BANNER
+  printf '%s\n  %s%s%s\n  %s\n%s%s%s\n' \
+    "$reset" "$bold" 'SellBot · Магазин в Telegram' "$reset" \
+    'Ubuntu 24.04 · Python 3.12 · systemd' "$accent" "$rule" "$reset"
+}
+
 section() {
-  printf '\n%s── %s ──%s\n' "$accent" "$1" "$reset"
+  printf '\n%s%s%s\n  %s%s%s\n%s%s%s\n\n' \
+    "$accent" "$rule" "$reset" "$bold" "$1" "$reset" "$accent" "$rule" "$reset"
 }
 
 show_result() {
-  printf '\n%s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
+  section 'Установка завершена'
+  printf '  %s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
   printf '  Открой бота в Telegram и отправь /start.\n'
   printf '  Резервная копия: %s\n' "$2"
   printf '  Журнал: sudo journalctl -u %s -n 30 --no-pager\n\n' "$1"
 }
 
-section 'SellBot · Магазин в Telegram'
-printf '  %s\n' 'Ubuntu 24.04 · Python 3.12 · systemd'
+banner
 
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 APP=/opt/shop-bot

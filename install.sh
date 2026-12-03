@@ -2,6 +2,29 @@
 # SellBot installer/updater: Ubuntu 24.04, Python 3.12, systemd.
 set -Eeuo pipefail
 umask 077
+
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+  accent=$'\033[1;36m'
+  green=$'\033[1;32m'
+  reset=$'\033[0m'
+else
+  accent='' green='' reset=''
+fi
+
+section() {
+  printf '\n%s── %s ──%s\n' "$accent" "$1" "$reset"
+}
+
+show_result() {
+  printf '\n%s[OK]%s Служба %s запущена и включена в автозагрузку.\n' "$green" "$reset" "$1"
+  printf '  Открой бота в Telegram и отправь /start.\n'
+  printf '  Резервная копия: %s\n' "$2"
+  printf '  Журнал: sudo journalctl -u %s -n 30 --no-pager\n\n' "$1"
+}
+
+section 'SellBot · Магазин в Telegram'
+printf '  %s\n' 'Ubuntu 24.04 · Python 3.12 · systemd'
+
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 APP=/opt/shop-bot
 DATA=/var/lib/sellbot
@@ -18,6 +41,7 @@ flock -n 9 || { echo 'Another SellBot installation is running.'; exit 1; }
   echo 'This installer supports Ubuntu 24.04 (Python 3.12).'; exit 1;
 }
 
+section '1/5 · Настройка Telegram'
 # Ask only on first installation. Existing secrets are reused during an update.
 install -d -m 700 "$DATA" "$RELEASE_ROOT"
 if [[ ! -s $DATA/config.env ]]; then
@@ -30,14 +54,15 @@ if [[ ! -s $DATA/config.env ]]; then
 fi
 if [[ ! -s $DATA/config.env ]]; then
   [[ -r /dev/tty ]] || { echo 'Run interactively, or SSH with -t, to enter token and Telegram ID.'; exit 1; }
-  read -rsp 'BotFather token: ' bot_token </dev/tty; printf '\n' >/dev/tty
-  [[ $bot_token =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || { echo 'Invalid token format.'; exit 1; }
-  read -rp 'Your numeric Telegram admin ID: ' admin_id </dev/tty
-  [[ $admin_id =~ ^[1-9][0-9]{0,18}$ ]] || { echo 'Telegram ID must be a positive number.'; exit 1; }
+  read -rsp 'Токен от BotFather: ' bot_token </dev/tty; printf '\n' >/dev/tty
+  [[ $bot_token =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || { echo 'Неверный формат токена.'; exit 1; }
+  read -rp 'Числовой Telegram ID администратора: ' admin_id </dev/tty
+  [[ $admin_id =~ ^[1-9][0-9]{0,18}$ ]] || { echo 'Telegram ID должен быть положительным числом.'; exit 1; }
   printf 'BOT_TOKEN=%s\nADMIN_IDS=%s\n' "$bot_token" "$admin_id" >"$DATA/config.env"
   unset bot_token admin_id
 fi
 chmod 600 "$DATA/config.env"
+section '2/5 · Системные зависимости'
 apt-get update
 apt-get install -y python3.12 python3.12-venv curl ca-certificates
 id shopbot >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin shopbot
@@ -46,6 +71,7 @@ release="$RELEASE_ROOT/$stamp"
 archive=$(mktemp /tmp/sellbot-archive.XXXXXX)
 mkdir -m 755 "$release"
 trap 'rm -f -- "$archive"' EXIT
+section '3/5 · Загрузка проекта и подготовка Python'
 curl --fail --silent --show-error --location "https://codeload.github.com/wseinsshop-alt/SellBot/tar.gz/$REF" -o "$archive"
 tar -xzf "$archive" --strip-components=1 -C "$release"
 [[ -f $release/main.py && -f $release/main/main.py && -f $release/requirements.txt ]] || {
@@ -91,6 +117,7 @@ rollback() {
 trap rollback ERR
 if [[ $was_active == 1 ]]; then systemctl stop shop-bot; fi
 
+section '4/5 · Резервная копия и обновление'
 # Snapshot live SQLite through the backup API after stopping its writer.
 python3.12 - "$APP" "$DATA" "$snapshot" <<'PY'
 import os, shutil, sqlite3, sys
@@ -137,6 +164,7 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 UNIT
+section '5/5 · Запуск службы'
 systemctl daemon-reload
 systemctl enable shop-bot
 systemctl restart shop-bot
@@ -146,7 +174,5 @@ systemctl is-active --quiet shop-bot
   echo 'The new process restarted during startup.'; false;
 }
 trap - ERR
-echo 'SellBot is running. Open the bot in Telegram and send /start.'
-echo "Backup before update: $snapshot. Keep it outside this server as well."
-systemctl status shop-bot --no-pager --lines=0
+show_result shop-bot.service "$snapshot"
 exit 0

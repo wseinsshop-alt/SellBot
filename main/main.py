@@ -421,6 +421,7 @@ T["ru"].update({
     "bal_minmax": "Укажите сумму от 10 до {max} {unit}",
     "bal_amount_prompt": "✍️ Отправьте сумму пополнения от 10 до {max} {unit}. Лимит за одно пополнение — 10 000 ₽.",
     "support_contact_text": "🆘 <b>Поддержка магазина</b>\n\nПо вопросам покупки или оплаты свяжитесь с {contact}.\nНажмите «Написать в поддержку» — откроется чат поддержки в Telegram. Там опишите проблему и укажите номер заказа, если он есть.",
+    "support_not_configured": "Владелец магазина пока не указал контакт поддержки.",
     "b_contact_support": "✍️ Написать в поддержку",
     "pay_limit": "⚠️ Максимальная сумма одной оплаты — 10 000 ₽.",
     "bal_platega_missing": "Пополнение через Platega не настроено.",
@@ -456,6 +457,7 @@ T["en"].update({
     "bal_minmax": "Enter an amount from 10 to {max} {unit}",
     "bal_amount_prompt": "✍️ Send a top-up amount from 10 to {max} {unit}. The limit per top-up is 10,000 RUB.",
     "support_contact_text": "🆘 <b>Shop support</b>\n\nFor purchase or payment questions, contact {contact}.\nTap “Contact support” to open the support chat in Telegram. Describe your issue there and include your order number if available.",
+    "support_not_configured": "The shop owner has not added a support contact yet.",
     "b_contact_support": "✍️ Contact support",
     "pay_limit": "⚠️ The maximum amount per payment is 10,000 RUB.",
     "bal_platega_missing": "Top-up via Platega is not configured.",
@@ -1558,7 +1560,9 @@ async def profile(update, ctx):
 async def support(update, ctx):
     uid = update.effective_user.id
     ctx.user_data["state"] = None
-    support_username = (cfg("support_username") or "zenit_support_bot").strip()
+    support_username = (cfg("support_username") or "").strip()
+    if not support_username:
+        return await show(update, ctx, t(uid, "support_not_configured"), [back_row(uid)])
     if support_username.startswith("https://t.me/"):
         support_url = support_username
     else:
@@ -1877,8 +1881,10 @@ async def import_keys_text(update, ctx, text):
 async def adm_cfg(update, ctx):
     uid = update.effective_user.id
     if not is_admin(uid): return await alert(update, "⛔")
+    support_username = (cfg("support_username") or "").strip().removeprefix("https://t.me/").lstrip("@")
+    support_label = f"@{support_username}" if support_username else "не настроена"
     rows = [
-        [Btn(f"🆘 Поддержка: @{(cfg('support_username') or 'zenit_support_bot').replace('https://t.me/', '').lstrip('@')}", callback_data="cfg_support")],
+        [Btn(f"🆘 Поддержка: {support_label}", callback_data="cfg_support")],
         [Btn(f"🎁 Реф. %: {cfg('ref_percent') or os.getenv('REF_PERCENT', '0')}", callback_data="cfg_ref")],
         [Btn(f"⭐ Оплата звёздами: {'✅ Включена' if cfg('stars_enabled') != '0' else '❌ Выключена'}", callback_data="cfg_stars")],
         [Btn(f"💱 ₽ за ⭐: {cfg('rub_per_star') or os.getenv('RUB_PER_STAR', '1.7')}", callback_data="cfg_rub")],
@@ -1892,7 +1898,7 @@ async def adm_cfg(update, ctx):
 HIDDEN_TEXT_KEYS = {
 
     "b_rules", "b_agreement", "b_privacy", "b_faq", "b_catalog",
-    "tk_sent", "tk_reply", "sup_text", "support_contact_text", "paid_cb", "faq_text_unused",
+    "tk_sent", "tk_reply", "sup_text", "support_contact_text", "support_not_configured", "paid_cb", "faq_text_unused",
 }
 TEXT_LABELS = {
     "welcome": "Приветствие",
@@ -2319,7 +2325,7 @@ async def _route_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if d == "cfg_support":
         ctx.user_data["state"] = "cfg_support"
-        current_support = cfg("support_username") or "zenit_support_bot"
+        current_support = cfg("support_username") or "не настроена"
         return await show(update, ctx, f"🆘 <b>Настройка поддержки</b>\n\nТекущая поддержка: <code>{esc(current_support)}</code>\n\nОтправьте @username или ссылку https://t.me/username:", [back_row(uid, "adm_cfg")])
     if d == "cfg_ref":
         ctx.user_data["state"] = "cfg_ref"; return await show(update, ctx, "Реф. процент (0-100):", [back_row(uid, "adm_cfg")])
@@ -2911,9 +2917,11 @@ async def post_init(app):
     await app.bot.set_my_commands([
         BotCommand("start", "Главное меню"),
         BotCommand("cancel", "Отменить действие"),
+        BotCommand("paysupport", "Помощь с покупкой или оплатой"),
     ])
 
     app.bot_data["bg_task"] = asyncio.create_task(bg_loop(app))
+    log.info("SellBot connected to Telegram")
 
 async def post_shutdown(app):
     task = app.bot_data.get("bg_task")
@@ -2921,13 +2929,13 @@ async def post_shutdown(app):
 
 def main():
     if not BOT_TOKEN or not ADMIN_IDS:
-        print("Заполните BOT_TOKEN и ADMIN_IDS в config.env. Инструкция — README.md.")
-        return
+        raise SystemExit("Заполните BOT_TOKEN и ADMIN_IDS в config.env. Инструкция — README.md.")
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("fixtexts", fixtexts))
+    app.add_handler(CommandHandler("paysupport", support, filters=filters.ChatType.PRIVATE))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, paid))
     app.add_handler(CallbackQueryHandler(on_cb))
@@ -2935,7 +2943,6 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
-    log.info("Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

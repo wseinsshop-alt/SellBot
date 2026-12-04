@@ -11,7 +11,7 @@
 ![SQLite](https://img.shields.io/badge/Database-SQLite-003B57?logo=sqlite&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-64748B)
 
-[Быстрый запуск](#start) · [Настройка товаров](#products) · [Профиль](#profile) · [Бэкап и экспорт](#backup)
+[Быстрый запуск](#start) · [Pterodactyl](#pterodactyl) · [Настройка товаров](#products) · [Профиль](#profile) · [Бэкап и экспорт](#backup)
 
 </div>
 
@@ -39,6 +39,7 @@ SellBot — Telegram-бот для продажи цифровых товаро�
 
 - [Состав сборки](#files)
 - [Запуск на Ubuntu](#start)
+- [Запуск в Pterodactyl без SSH](#pterodactyl)
 - [Первый товар](#products)
 - [Выдача ключей](#keys)
 - [Выдача файлов](#documents)
@@ -179,6 +180,19 @@ chmod 600 config.env
 | `/start` | Главное меню и сброс текущего ввода |
 | `/cancel` | Завершить загрузку или отменить ввод |
 | `/fixtexts` | Исправить старые шаблоны цен, только для владельца |
+
+<a id="pterodactyl"></a>
+## 🦖 Установка через Pterodactyl без SSH
+
+Язык проекта — **Python**. В панели выберите шаблон (egg) **Python Generic** и Docker-образ **Python 3.12**. Если хостинг показывает только игровые шаблоны, попросите поддержку добавить [Python Generic](https://github.com/pterodactyl/generic-eggs/tree/main/python). В этом варианте панель сама запускает процесс и устанавливает зависимости из `requirements.txt`.
+
+1. В **Startup (Запуск)** включите **User Uploaded Files** (`USER_UPLOAD=1`), если это поле доступно. При загрузке ZIP можно оставить **Git Repo Address** пустым и **Auto Update** выключенным.
+2. Скачайте проект через **Code → Download ZIP**. Загрузите архив в **Files (Файлы)** и распакуйте. Перенесите содержимое `SellBot-main/` в корень сервера, сохранив папку `main/`. В корне должны быть `main.py`, `requirements.txt` и `config.env`. Если в панели нет распаковки, распакуйте ZIP на компьютере и загрузите файлы с той же структурой.
+3. В **Startup** поставьте **App py file** (`PY_FILE`) в `main.py`, а **Requirements file** (`REQUIREMENTS_FILE`) оставьте `requirements.txt`, если поле доступно. Стандартному egg достаточно этих настроек. Если хостинг даёт только одно редактируемое поле для всей команды запуска, укажите `python -m pip install --target .deps -r requirements.txt && PYTHONPATH=.deps python -u main.py` из корня сервера.
+4. В **Files** откройте корневой `config.env` и заполните `BOT_TOKEN` токеном от BotFather, а `ADMIN_IDS` — числовым Telegram ID владельца. Сохраните токен в серверном файле.
+5. Нажмите **Start**, дождитесь установки пакетов и проверьте **Console**. В личном чате с ботом отправьте `/start` и проверьте, что доступна **Админ-панель**.
+
+Бот использует polling. Контейнеру нужен исходящий HTTPS к Telegram и PyPI, а для Platega — доступ к этому провайдеру. При обновлении остановите бота и сохраните `config.env`, `main/shop.db` и `main/backups/`. Один токен должен обслуживать только один запущенный экземпляр.
 
 <a id="products"></a>
 ## 🛍 Создание первого товара

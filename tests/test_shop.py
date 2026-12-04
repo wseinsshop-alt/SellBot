@@ -94,6 +94,24 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(os.environ["BOT_TOKEN"], "local-token")
             self.assertEqual(os.environ["ADMIN_IDS"], "456")
 
+    def test_missing_config_exits_with_an_error(self):
+        for variable in ("BOT_TOKEN", "ADMIN_IDS"):
+            with self.subTest(variable=variable), patch.object(self.shop, variable, None):
+                with self.assertRaisesRegex(SystemExit, "BOT_TOKEN и ADMIN_IDS"):
+                    self.shop.main()
+
+    async def test_support_uses_only_the_configured_contact(self):
+        await self.shop.support(self.update, self.ctx)
+        _, _, message, rows = self.shop.show.await_args.args
+        self.assertIn("пока не указал контакт", message)
+        self.assertTrue(all(button.url is None for row in rows for button in row))
+
+        self.shop.set_cfg("support_username", "https://t.me/shop_support")
+        await self.shop.support(self.update, self.ctx)
+        _, _, message, rows = self.shop.show.await_args.args
+        self.assertIn("@shop_support", message)
+        self.assertEqual(rows[0][0].url, "https://t.me/shop_support")
+
     def test_external_data_directory_and_backup(self):
         data = Path(self.temp.name) / "private-data"
         spec = importlib.util.spec_from_file_location("external_shop", self.source)

@@ -718,8 +718,11 @@ async def guard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ref = None; m = update.message
         if m and m.text and m.text.startswith("/start ref_"):
             tail = m.text.split("ref_", 1)[1].strip()
-            if tail.isdigit() and int(tail) != u.id and one("SELECT 1 FROM users WHERE id=?", (int(tail),)):
-                ref = int(tail)
+            if re.fullmatch(r"[0-9]{1,19}", tail):
+                candidate = int(tail)
+                if (0 < candidate <= 2**63 - 1 and candidate != u.id
+                        and one("SELECT 1 FROM users WHERE id=?", (candidate,))):
+                    ref = candidate
         code = (u.language_code or "ru")[:2]
         lg = "ru" if code in ("ru", "uk", "be", "kk") else "en"
         db.execute("INSERT INTO users(id,username,name,joined,lang,ref_by) VALUES(?,?,?,?,?,?)",

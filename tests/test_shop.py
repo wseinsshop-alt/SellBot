@@ -26,6 +26,15 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.shop.short_name("  Название\n\tс пробелами\u200b  "),"Название с пробелами")
         self.assertEqual(self.shop.Btn("  Название\nтовара  ",callback_data="prod:1").text,"Название товара")
 
+    async def test_invalid_referral_does_not_block_registration(self):
+        for uid, tail in enumerate(("²", "9" * 19, "9" * 60, "103", "1"), start=100):
+            user = SimpleNamespace(id=uid, username=None, full_name="Buyer", language_code="ru")
+            message = SimpleNamespace(text="/start ref_" + tail, successful_payment=None)
+            update = SimpleNamespace(effective_user=user, pre_checkout_query=None, message=message)
+            await self.shop.guard(update, self.ctx)
+            row = self.shop.one("SELECT ref_by FROM users WHERE id=?", (uid,))
+            self.assertEqual(row["ref_by"], 1 if tail == "1" else None)
+
     def load_shop(self):
         spec = importlib.util.spec_from_file_location("shop_under_test", self.source)
         shop = importlib.util.module_from_spec(spec)

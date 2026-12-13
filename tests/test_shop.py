@@ -35,6 +35,14 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
             row = self.shop.one("SELECT ref_by FROM users WHERE id=?", (uid,))
             self.assertEqual(row["ref_by"], 1 if tail == "1" else None)
 
+    def test_owner_ids_never_join_adjacent_numbers(self):
+        parse = self.shop.parse_admin_ids
+        self.assertEqual(parse(" 12, 34, 56; 12 "), {12, 34, 56})
+        self.assertEqual(parse(""), set())
+        for value in ("0", "12 34", "²", "-5", "--1", "12,abc", "9223372036854775808"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "ADMIN_IDS"):
+                parse(value)
+
     def load_shop(self):
         spec = importlib.util.spec_from_file_location("shop_under_test", self.source)
         shop = importlib.util.module_from_spec(spec)

@@ -55,8 +55,19 @@ def _load_env():
 
 _load_env()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").replace(";", ",").split(",")
-             if x.lstrip("-").isdigit()}
+
+def parse_admin_ids(raw):
+    ids = set()
+    for part in re.split(r"\s*[,;]\s*", raw.strip()):
+        if not part:
+            continue
+        if not re.fullmatch(r"[0-9]{1,19}", part) or not 0 < int(part) <= 2**63 - 1:
+            raise ValueError("Проверьте ADMIN_IDS. Нужны положительные Telegram ID через запятую.")
+        ids.add(int(part))
+    return ids
+
+
+ADMIN_IDS = parse_admin_ids(os.getenv("ADMIN_IDS", ""))
 DATA_DIR = os.path.abspath(os.path.expanduser(os.getenv("SELLBOT_DATA_DIR") or BASE_DIR))
 os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
 DB_FILE = os.path.join(DATA_DIR, "shop.db")

@@ -129,6 +129,28 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@shop_support", message)
         self.assertEqual(rows[0][0].url, "https://t.me/shop_support")
 
+    def test_snapshot_preserves_manual_files_and_previous_copy_on_failure(self):
+        path = self.shop.create_backup(force=True)
+        manual = path.with_name('shop-manual.db')
+        manual.write_bytes(b'private')
+        for n in range(1,10):
+            path.with_name(f'shop-2020-01-{n:02}.db').touch()
+        self.shop.create_backup(force=True)
+        self.assertTrue(manual.exists())
+        self.assertEqual(len(list(path.parent.glob('shop-*.db'))),8)
+        before = path.read_bytes()
+        with patch.object(self.shop.os,'replace',side_effect=OSError('full')):
+            with self.assertRaises(OSError):
+                self.shop.create_backup(force=True)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(any(f.is_dir() for f in path.parent.iterdir()))
+
+    async def test_stock_alert_independent_of_backup(self):
+        self.shop.db.execute("UPDATE products SET low_threshold=10 WHERE id=1")
+        with patch.object(self.shop,'create_backup_threadsafe',side_effect=OSError('full')), patch.object(self.shop,'notify',AsyncMock()) as notify:
+            await self.shop.extension_tick(SimpleNamespace())
+            notify.assert_awaited_once()
+
     def test_external_data_directory_and_backup(self):
         data = Path(self.temp.name) / "private-data"
         spec = importlib.util.spec_from_file_location("external_shop", self.source)

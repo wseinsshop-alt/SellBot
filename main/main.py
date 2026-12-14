@@ -1,3 +1,5 @@
+import tempfile
+import threading
 import asyncio, contextvars, pathlib, html, io, json, logging, math, os, re, sqlite3, time, uuid
 from datetime import datetime, timezone
 from collections import Counter
@@ -3174,20 +3176,43 @@ async def deliver_order(ctx,chat_id,o,head=None):
         return await send(ctx,chat_id,"Архивный заказ. Обратитесь в поддержку с его номером.")
     await send(ctx,chat_id,"🛍 Нужен ещё один?",Markup([[Btn("Купить повторно",callback_data=f"prod:{o['product_id']}")]]))
 
+_backup_lock = threading.Lock()
+
+
+def _write_snapshot(source, force):
+    folder = pathlib.Path(DATA_DIR) / 'backups'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    with _backup_lock:
+        stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+        path = folder / f'shop-{stamp}.db'
+        if path.exists() and not force:
+            return path
+        with tempfile.TemporaryDirectory(dir=folder) as scratch:
+            tmp = pathlib.Path(scratch) / 'snapshot.db'
+            with closing(sqlite3.connect(tmp)) as dest:
+                source.backup(dest)
+                if dest.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise sqlite3.DatabaseError("Проверка резервной копии не пройдена")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        managed = sorted((f for f in folder.glob('shop-*.db')
+                          if re.fullmatch(r'shop-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db', f.name)
+                          and f != path and f.is_file() and not f.is_symlink()), reverse=True)
+        for old in managed[6:]:
+            old.unlink(missing_ok=True)
+        return path
+
+
 def create_backup(force=False):
-    folder=pathlib.Path(DATA_DIR)/'backups'; folder.mkdir(mode=0o700,exist_ok=True)
-    stamp=datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    path=folder/f'shop-{stamp}.db'
-    if path.exists() and not force: return path
-    tmp=folder/f'.{stamp}.tmp'
-    with closing(sqlite3.connect(tmp)) as dest: db.backup(dest)
-    os.chmod(tmp,0o600); os.replace(tmp,path)
-    for old in sorted(folder.glob('shop-*.db'),reverse=True)[7:]: old.unlink()
-    return path
+    return _write_snapshot(db, force)
+
 
 async def extension_tick(app):
     ACTOR.set(0)
-    await asyncio.to_thread(create_backup_threadsafe)
+    try:
+        await asyncio.to_thread(create_backup_threadsafe)
+    except (OSError, sqlite3.Error) as exc:
+        log.warning("Резервная копия не создана (%s). Проверьте диск и каталог backups.", type(exc).__name__)
     for p in q("SELECT * FROM products WHERE delivery_type IN ('key','file') AND low_threshold>0"):
         n=stock(p['id'])
         if n>p['low_threshold']:
@@ -3198,14 +3223,9 @@ async def extension_tick(app):
 
 
 def create_backup_threadsafe():
+    with closing(sqlite3.connect(DB_FILE)) as source:
+        return _write_snapshot(source, False)
 
-    folder=pathlib.Path(DATA_DIR)/'backups'; folder.mkdir(mode=0o700,exist_ok=True)
-    path=folder/f"shop-{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.db"
-    if path.exists(): return
-    tmp=folder/'.daily.tmp'
-    with closing(sqlite3.connect(DB_FILE)) as source, closing(sqlite3.connect(tmp)) as dest: source.backup(dest)
-    os.chmod(tmp,0o600); os.replace(tmp,path)
-    for old in sorted(folder.glob('shop-*.db'),reverse=True)[7:]: old.unlink()
 
 async def extension_loop(app):
     while True:
@@ -3231,8 +3251,10 @@ async def post_shutdown(app):
     if bg:
         try: await bg
         except asyncio.CancelledError: pass
-    create_backup(force=True)
-    db.close()
+    try:
+        create_backup(force=True)
+    finally:
+        db.close()
 
 if __name__ == '__main__':
     main()

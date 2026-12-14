@@ -145,6 +145,16 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse(any(f.is_dir() for f in path.parent.iterdir()))
 
+    def test_batch_counts_match_single_product_stock(self):
+        shop = self.shop
+        shop.db.execute("INSERT INTO products(id,section_id,name,delivery_type) VALUES(2,1,'File','file'),(3,1,'Empty','key')")
+        shop.db.executemany("INSERT INTO keys(product_id,value,kind,sold_to,bad) VALUES(?,?,?,?,?)", [
+            (1,'Extra',None,None,0), (1,'Skip','file:q',None,0),
+            (2,'File','file:f',None,0), (2,'Sold','file:b',1,0), (2,'Bad','file:c',None,1)])
+        counts = {p['id']: p['available'] for p in shop.stock_alert_rows()}
+        self.assertEqual(counts, {pid: shop.stock(pid) for pid in (1,2,3)})
+        self.assertEqual(counts, {1:4,2:1,3:0})
+
     async def test_stock_alert_independent_of_backup(self):
         self.shop.db.execute("UPDATE products SET low_threshold=10 WHERE id=1")
         with patch.object(self.shop,'create_backup_threadsafe',side_effect=OSError('full')), patch.object(self.shop,'notify',AsyncMock()) as notify:

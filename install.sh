@@ -217,7 +217,7 @@ tar -xzf "$archive" --strip-components=1 -C "$release"
   echo 'В скачанном архиве не хватает файлов проекта.'; exit 1;
 }
 python3.12 -m venv "$release/.venv"
-task 'Установка библиотек Python' "$release/.venv/bin/python" -m pip install --disable-pip-version-check -r "$release/requirements.txt"
+task 'Установка библиотек Python' "$release/.venv/bin/python" -m pip install --no-cache-dir --disable-pip-version-check -r "$release/requirements.txt"
 "$release/.venv/bin/python" -m py_compile "$release/main.py" "$release/main/main.py"
 "$release/.venv/bin/python" -c 'import telegram, httpx, sqlite3, ssl, apscheduler'
 chmod 755 /opt/sellbot "$RELEASE_ROOT"

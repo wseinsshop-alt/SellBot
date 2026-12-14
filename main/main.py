@@ -210,6 +210,7 @@ def init_db(connection=None):
     _add_col("products", "sort_order", "INTEGER DEFAULT 0", target)
     _add_col("products", "replace_days", f"INTEGER DEFAULT {REPLACE_DAYS}", target)
     init_shop_extensions(target)
+    target.execute("CREATE INDEX IF NOT EXISTS available_keys ON keys(product_id,kind) WHERE sold_to IS NULL AND bad=0")
 
     target.execute("DELETE FROM settings WHERE key IN ('text_ru_b_catalog','text_en_b_catalog')")
     target.execute("UPDATE products SET sort_order=id WHERE sort_order=0")
@@ -3207,14 +3208,23 @@ def create_backup(force=False):
     return _write_snapshot(db, force)
 
 
+def stock_alert_rows():
+    return q("""SELECT p.id,p.name,p.low_threshold,p.low_notified,count(k.id) AS available
+                FROM products p LEFT JOIN keys k ON k.product_id=p.id
+                  AND k.sold_to IS NULL AND k.bad=0
+                  AND (COALESCE(k.kind,'text') LIKE 'file:%')=(p.delivery_type='file')
+                WHERE p.delivery_type IN ('key','file') AND p.low_threshold>0
+                GROUP BY p.id""")
+
+
 async def extension_tick(app):
     ACTOR.set(0)
     try:
         await asyncio.to_thread(create_backup_threadsafe)
     except (OSError, sqlite3.Error) as exc:
         log.warning("Резервная копия не создана (%s). Проверьте диск и каталог backups.", type(exc).__name__)
-    for p in q("SELECT * FROM products WHERE delivery_type IN ('key','file') AND low_threshold>0"):
-        n=stock(p['id'])
+    for p in stock_alert_rows():
+        n=p['available']
         if n>p['low_threshold']:
             if p['low_notified']: db.execute("UPDATE products SET low_notified=0 WHERE id=?",(p['id'],))
         elif not p['low_notified']:

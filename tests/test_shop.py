@@ -216,6 +216,14 @@ class ShopTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*app.bot_data.values())
         self.assertEqual(self.shop.balance(1), 40)
 
+    async def test_menu_timeout_keeps_background_tasks(self):
+        app = SimpleNamespace(bot=self.bot, bot_data={})
+        self.bot.set_my_commands.side_effect = self.shop.TelegramError("timeout")
+        with patch.object(self.shop, "bg_loop", AsyncMock()), patch.object(self.shop, "extension_loop", AsyncMock()):
+            await self.shop.post_init(app)
+            self.assertEqual(set(app.bot_data), {"bg_task","shop_task"})
+            await asyncio.gather(*app.bot_data.values())
+
     async def test_database_failure_rolls_back_debit(self):
         self.shop.db.execute("CREATE TRIGGER fail_payment BEFORE INSERT ON payments BEGIN SELECT RAISE(ABORT,'test failure'); END")
         await self.shop.create_platega_order(self.update, self.ctx)

@@ -2928,11 +2928,14 @@ async def on_error(update, ctx):
 
 async def post_init(app):
     recover_stuck(startup=True)
-    await app.bot.set_my_commands([
-        BotCommand("start", "Главное меню"),
-        BotCommand("cancel", "Отменить действие"),
-        BotCommand("paysupport", "Помощь с покупкой или оплатой"),
-    ])
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start", "Главное меню"),
+            BotCommand("cancel", "Отменить действие"),
+            BotCommand("paysupport", "Помощь с покупкой или оплатой"),
+        ])
+    except TelegramError as exc:
+        log.warning("Не удалось обновить меню Telegram (%s). Команды доступны вручную.", type(exc).__name__)
 
     app.bot_data["bg_task"] = asyncio.create_task(bg_loop(app))
     log.info("SellBot connected to Telegram")
@@ -2957,7 +2960,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=3)
 
 
 DELIVERY_TYPES = {"key": "🔑 Ключи", "file": "📁 Файл"}

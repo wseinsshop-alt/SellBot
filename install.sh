@@ -14,40 +14,73 @@ fi
 
 phases=(
   'Доступ к магазину'
+  'Подготовка VPS'
+  'Сборка магазина'
+  'Смена версии'
+  'Запуск SellBot'
+)
+hints=(
+  'Токен и Telegram ID'
   'Пакеты Ubuntu'
-  'Новая версия магазина'
-  'Снимок базы и переключение версии'
-  'Запуск магазина'
+  'Код и библиотеки'
+  'Снимок базы при обновлении'
+  'Служба systemd'
 )
 
+# Keep the installer self-contained for downloads and SSH sessions.
+ui_width=${COLUMNS:-}
+if [[ -z $ui_width && -t 1 ]] && ui_size=$(stty size 2>/dev/null <&1); then
+  ui_width=${ui_size##* }
+fi
+if [[ $ui_width =~ ^[0-9]{1,4}$ ]] && (( 10#$ui_width > 0 )); then
+  ui_width=$((10#$ui_width))
+else
+  ui_width=80
+fi
+
 banner() {
-  local width=${COLUMNS:-} size
-  if [[ -z $width && -t 0 ]] && size=$(stty size 2>/dev/null); then width=${size##* }; fi
-  width=${width:-80}
   printf '\n'
-  if [[ $width =~ ^[0-9]{1,3}$ ]] && (( 10#$width >= 36 )); then
+  if (( ui_width >= 60 )); then
     printf '  %s%s %s%s%s\n' "$accent" '▄▀▀▀ █▀▀▀ █   █  ' "$second" '█▀▀▄ ▄▀▀▄ ▀▀█▀▀' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '▀▀▀▄ █▀▀  █   █  ' "$second" '█▀▀▄ █  █   █' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '▄▄▄▀ █▄▄▄ █▄▄ █▄▄' "$second" '█▄▄▀ ▀▄▄▀   █' "$reset"
-    printf '\n'
+    printf '  %s%s%s   /   %s\n' "$bold" 'SellBot' "$reset" 'Магазин в Telegram'
+    printf '  %s%s%s   ·   %s\n' "$second" "$1" "$reset" 'Python 3.12  ·  Ubuntu 24.04'
+  else
+    printf '  %s%s%s' "$accent" 'SellBot' "$reset"
+    if (( ui_width < 32 )); then printf '\n  '; else printf '  ·  '; fi
+    printf '%s%s%s\n' "$second" "$1" "$reset"
   fi
-  printf '  %sSellBot%s  /  Магазин в Telegram\n' "$bold" "$reset"
-  printf '  %s%s%s  ·  Ubuntu 24.04  /  Python 3.12\n' "$second" "$1" "$reset"
 }
 
 section() {
-  printf '\n  %s◆%s  %s%s%s\n\n' "$accent" "$reset" "$bold" "$1" "$reset"
+  printf '\n  %s◆%s  %s%s%s\n' "$accent" "$reset" "$bold" "$1" "$reset"
+}
+
+# The preview is a plan. The progress bar is for the running installer only.
+preview_plan() {
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  section 'План установки'
+  for ((i=0; i<total; i++)); do
+    printf '  %s%02d/%02d%s  %s' "$accent" "$((i+1))" "$total" "$reset" "${phases[i]}"
+    if (( ui_width >= 60 )); then
+      printf '%*s%s│%s  %s' "$((22-${#phases[i]}))" '' "$second" "$reset" "${hints[i]}"
+    fi
+    printf '\n'
+  done
 }
 
 stage() {
-  local i total=${#phases[@]}
-  printf '\n  %s' "$accent"
-  for ((i=1; i<=total; i++)); do
-    if (( i < $1 )); then printf '━'
-    elif (( i == $1 )); then printf '●'
-    else printf '·'; fi
-  done
-  printf '%s  %02d/%02d  %s%s%s\n' "$reset" "$1" "$total" "$bold" "${phases[$1-1]}" "$reset"
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  printf '\n  %s%02d/%02d%s  %s%s%s' "$accent" "$1" "$total" "$reset" "$bold" "${phases[$1-1]}" "$reset"
+  if (( ui_width >= 48 )); then
+    printf '%*s%s' "$((22-${#phases[$1-1]}))" '' "$second"
+    for ((i=1; i<=total; i++)); do
+      if (( i <= $1 )); then printf '━━'; else printf '┄┄'; fi
+    done
+    printf '%s' "$reset"
+  fi
+  printf '\n'
 }
 
 fail() {
@@ -59,7 +92,7 @@ fail() {
 task() {
   local label=$1 log code started=$SECONDS
   shift
-  printf '         %s›%s  %s\n' "$second" "$reset" "$label"
+  printf '    %s›%s  %s\n' "$second" "$reset" "$label"
   if [[ ${INSTALL_VERBOSE:-0} == 1 ]]; then
     "$@"
     return
@@ -68,7 +101,7 @@ task() {
   if "$@" >"$log" 2>&1; then
     rm -f -- "$log"
     if (( SECONDS - started >= 5 )); then
-      printf '         %s✓%s  %s с\n' "$green" "$reset" "$((SECONDS-started))"
+      printf '    %s✓%s  %s с\n' "$green" "$reset" "$((SECONDS-started))"
     fi
   else
     code=$?
@@ -81,15 +114,16 @@ task() {
 
 commands() {
   section 'Управление на VPS'
-  printf '  Статус    sudo systemctl status shop-bot --no-pager\n'
-  printf '  Журнал    sudo journalctl -u shop-bot -n 30 -f\n\n'
+  printf '  %s\n' 'sudo systemctl status shop-bot --no-pager' \
+    'sudo journalctl -u shop-bot -n 30 -f'
+  printf '\n'
 }
 
 next_steps() {
-  section 'Первый запуск в Telegram'
-  printf '  %s01%s  Отправьте боту /start в личном чате.\n' "$accent" "$reset"
-  printf '  %s02%s  В админ-панели создайте раздел и добавьте товар.\n' "$accent" "$reset"
-  printf '  %s03%s  Загрузите ключи или файлы и проверьте остаток.\n' "$accent" "$reset"
+  section 'Первый запуск'
+  printf '  %s01%s  /start в Telegram\n' "$accent" "$reset"
+  printf '  %s02%s  Создайте товар.\n' "$accent" "$reset"
+  printf '  %s03%s  Проверьте остаток.\n' "$accent" "$reset"
   commands
 }
 
@@ -97,9 +131,9 @@ case "${1:-}" in
   --preview)
     [[ $# == 1 ]] || fail 'Используйте --preview отдельно.'
     banner 'ПРЕДПРОСМОТР'
-    printf '\n  Пример установки. Изменения не вносятся.\n'
-    printf '\n  Подготовьте токен BotFather и Telegram ID владельца.\n'
-    for ((step=1; step<=${#phases[@]}; step++)); do stage "$step"; done
+    printf '  Без изменений на сервере.\n'
+    printf '\n  Токен от @BotFather\n  Telegram ID владельца\n'
+    preview_plan
     next_steps
     exit 0 ;;
   --help|-h)
@@ -122,6 +156,7 @@ exec 9>/var/lock/sellbot-install.lock
 flock -n 9 || { echo 'Установка SellBot уже выполняется.'; exit 1; }
 [[ $REF =~ ^[A-Za-z0-9._/-]+$ ]] || { echo 'Проверьте переменную SELLBOT_REF.'; exit 1; }
 [[ -d /run/systemd/system ]] || { echo 'Нужен сервер с работающим systemd.'; exit 1; }
+# shellcheck source=/dev/null
 . /etc/os-release
 [[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || {
   echo 'Для установки нужна Ubuntu 24.04 с Python 3.12.'; exit 1;
@@ -154,6 +189,8 @@ if [[ ! -s $DATA/config.env ]]; then
   done
   while true; do
     read -rp '  Telegram ID владельца  ›  ' admin_id </dev/tty || fail 'Ввод прерван.'
+    # Equal-length digit strings avoid signed arithmetic overflow at 2^63.
+    # shellcheck disable=SC2071
     if [[ $admin_id =~ ^[1-9][0-9]{0,18}$ ]] &&
        [[ ${#admin_id} -lt 19 || $admin_id < 9223372036854775808 ]]; then break; fi
     printf '  Укажите положительный числовой ID владельца.\n' >&2

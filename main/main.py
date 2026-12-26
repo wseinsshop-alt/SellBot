@@ -109,6 +109,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 db = sqlite3.connect(DB_FILE, check_same_thread=False, isolation_level=None)
 db.row_factory = sqlite3.Row
+db.create_function("shop_fold", 1, lambda value: (value or "").casefold(), deterministic=True)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, joined INTEGER,
     lang TEXT DEFAULT 'ru', balance INTEGER DEFAULT 0, ref_by INTEGER, banned INTEGER DEFAULT 0);
@@ -797,24 +798,101 @@ async def fixtexts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text("✅ Все тексты цен уже в порядке, менять нечего.")
 
-async def catalog(update, ctx):
+PAGE_SIZE = 8
+
+
+def browse_page(items, page):
+    pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * PAGE_SIZE
+    return items[start:start + PAGE_SIZE], page, pages
+
+
+def navigation(page, pages, prefix):
+    buttons = []
+    if page:
+        buttons.append(Btn("‹", callback_data=f"{prefix}:{page - 1}"))
+    if page + 1 < pages:
+        buttons.append(Btn("›", callback_data=f"{prefix}:{page + 1}"))
+    return [buttons] if buttons else []
+
+
+async def catalog(update, ctx, page=0):
     uid = update.effective_user.id
-    secs = q("SELECT * FROM sections ORDER BY id")
-    if not secs:
+    sections = q("""SELECT s.id,s.name,COUNT(p.id) AS total FROM sections s
+                    LEFT JOIN products p ON p.section_id=s.id AND p.delivery_type IN ('key','file')
+                    GROUP BY s.id ORDER BY s.id""")
+    if not sections:
         return await show(update, ctx, t(uid, "cat_empty"), [back_row(uid)],
                           photo=pic(uid, "cat_empty") or pic(uid, "catalog_text"))
-    rows = [[Btn(s["name"], callback_data=f"sec:{s['id']}")] for s in secs] + [back_row(uid)]
-    await show(update, ctx, t(uid, "catalog_text"), rows,
-               photo=pic(uid, "catalog_text"))
+    visible, page, pages = browse_page(sections, page)
+    rows = [[Btn(f"{short_name(s['name'], 48)} · {s['total']}", callback_data=f"sec:{s['id']}")] for s in visible]
+    rows += navigation(page, pages, "catalog")
+    rows += [[Btn(t(uid, "b_search"), callback_data="search")], back_row(uid)]
+    text = t(uid, "catalog_text")
+    if pages > 1:
+        text += f"\n\n{page+1} / {pages}"
+    await show(update, ctx, text, rows, photo=pic(uid, "catalog_text"))
 
-async def section(update, ctx, sid):
+
+def browse_products(sid=None, query="", available=False):
+    # Literal case-insensitive search also works for Cyrillic, % and _.
+    conditions = ["p.delivery_type IN ('key','file')"]
+    args = []
+    if sid is not None:
+        conditions.append("p.section_id=?")
+        args.append(sid)
+    if query:
+        conditions.append("instr(shop_fold(p.name), ?) > 0")
+        args.append(query.casefold())
+    return q("""SELECT p.*,COUNT(k.id) AS remaining FROM products p
+                LEFT JOIN keys k ON k.product_id=p.id AND k.sold_to IS NULL AND k.bad=0
+                  AND ((p.delivery_type='file') = (COALESCE(k.kind,'text') LIKE 'file:%'))
+                WHERE """ + " AND ".join(conditions) + """
+                GROUP BY p.id """ + ("HAVING COUNT(k.id)>0 " if available else "") +
+             "ORDER BY p.pinned DESC,p.sort_order ASC,p.id DESC", tuple(args))
+
+
+async def section(update, ctx, sid, page=0, available=False):
     uid = update.effective_user.id
-    s = one("SELECT * FROM sections WHERE id=?", (sid,))
-    if not s: return await catalog(update, ctx)
-    prods = q("SELECT * FROM products WHERE section_id=? AND delivery_type IN ('key','file') ORDER BY pinned DESC, sort_order ASC, id DESC", (sid,))
-    rows = [[Btn(product_label(p["name"], f"{rub_amount(p, p['price'])} ₽ ({stock_txt(stock(p['id']))})"), callback_data=f"prod:{p['id']}")]
-            for p in prods] + [back_row(uid, "cat")]
-    await show(update, ctx, f"<b>{esc(s['name'])}</b>\n\n{esc(s['description'] or '')}\n\n{t(uid, 'sec_pick')}", rows, photo=s["photo"])
+    en = lang_of(uid) == "en"
+    photo = None
+    if sid is None:
+        query = ctx.user_data.get("catalog_query", "")
+        if not query:
+            return await show(update, ctx, t(uid, "search_ask"), [[Btn(t(uid, "b_search"), callback_data="search")], back_row(uid)])
+        title = "🔎 <b>" + esc(query) + "</b>"
+        back = "cat"
+    else:
+        s = one("SELECT * FROM sections WHERE id=?", (sid,))
+        if not s:
+            return await catalog(update, ctx)
+        title = f"<b>{esc(s['name'])}</b>"
+        if s["description"]:
+            title += "\n" + esc(s["description"])
+        photo, query = s["photo"], ""
+        pos = one("SELECT COUNT(*) AS n FROM sections WHERE id<?", (sid,))["n"]
+        back = f"catalog:{pos // PAGE_SIZE}"
+    products = browse_products(sid, query, available)
+    visible, page, pages = browse_page(products, page)
+    prefix = f"browse:{sid if sid is not None else 'find'}"
+    route = f"{prefix}:{int(available)}"
+    ctx.user_data["catalog_back"] = (f"{route}:{page}", [p["id"] for p in visible])
+    rows = []
+    for p in visible:
+        detail = f"{rub_amount(p, p['price'])} ₽ ({stock_txt(p['remaining'])})"
+        rows.append([Btn(product_label(p["name"], detail), callback_data=f"prod:{p['id']}")])
+    rows += navigation(page, pages, route)
+    toggle = ("Show all" if en else "Показать все") if available else ("In stock" if en else "В наличии")
+    rows += [[Btn(toggle, callback_data=f"{prefix}:{int(not available)}:0"),
+              Btn(t(uid, "b_search"), callback_data="search")], back_row(uid, back)]
+    count = ("Products" if en else "Товаров") + f" · {len(products)}"
+    if pages > 1:
+        count += f"   |   {page+1} / {pages}"
+    if not visible:
+        count = t(uid, "search_none") if not available else ("Out of stock" if en else "Нет товаров в наличии")
+    await show(update, ctx, title + "\n\n" + count, rows, photo=photo)
+
 
 async def product(update, ctx, pid):
     uid = update.effective_user.id
@@ -833,8 +911,10 @@ async def product(update, ctx, pid):
         text += "\n\n" + t(uid, "p_none")
         sub = one("SELECT 1 FROM restock_subs WHERE user_id=? AND product_id=?", (uid, pid))
         rows.append([Btn(t(uid, "b_notify_off" if sub else "b_notify"), callback_data=f"nf:{pid}")])
-    rows.append([Btn("❤️ Избранное", callback_data=f"ext:favorite:{pid}")])
-    rows.append([Btn(t(uid, "b_back"), callback_data=f"sec:{p['section_id']}"),
+    previous, shown = ctx.user_data.get("catalog_back", ("", ()))
+    back = previous if pid in shown else f"sec:{p['section_id']}"
+    rows.append([Btn("❤️ Favorites" if lang_of(uid) == "en" else "❤️ Избранное", callback_data=f"ext:favorite:{pid}")])
+    rows.append([Btn(t(uid, "b_back"), callback_data=back),
                   Btn(t(uid, "b_home"), callback_data="home")])
     await show(update, ctx, text, rows, photo=p["photo"])
 
@@ -1329,7 +1409,7 @@ def fulfill(payer, owner, pid, promo_id, bal_used, value, stars, rub, method, ch
         if db.in_transaction: db.execute("ROLLBACK")
         raise
 
-async def deliver_order(ctx, chat_id, o, head=None):
+async def deliver_keys(ctx, chat_id, o, head=None):
     items = q("SELECT k.*, p.name pname FROM order_keys ok JOIN keys k ON k.id=ok.key_id "
               "JOIN products p ON p.id=k.product_id WHERE ok.order_id=?", (o["id"],))
     text = head or t(chat_id, "paid_head")
@@ -2094,6 +2174,13 @@ async def _route_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("platega_merchant_pending", None)
     if d == "home": return await send_home(update, ctx)
     if d == "cat": return await catalog(update, ctx)
+    if re.fullmatch(r"catalog:[0-9]{1,9}", d):
+        return await catalog(update, ctx, int(d.split(":")[1]))
+    match = re.fullmatch(r"browse:(find|[0-9]{1,18}):([01]):([0-9]{1,9})", d)
+    if match:
+        section_id, available, page = match.groups()
+        return await section(update, ctx, None if section_id == "find" else int(section_id),
+                             int(page), available == "1")
     if d.startswith("sec:"): return await section(update, ctx, int(d[4:]))
     if d.startswith("prod:"): return await product(update, ctx, int(d[5:]))
     if d.startswith("co:"): return await checkout_start(update, ctx, int(d[3:]))
@@ -2119,7 +2206,7 @@ async def _route_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "orders": return await orders_screen(update, ctx)
     if d == "search":
         ctx.user_data["state"] = "search"
-        return await show(update, ctx, "🔎 <b>Поиск товара</b>\nВведите название или часть названия:", [back_row(uid)])
+        return await show(update, ctx, t(uid, "search_ask"), [back_row(uid)])
     if d == "balance": return await balance_screen(update, ctx)
     if d == "bal_topup": return await balance_topup_start(update, ctx)
     if d in ("bal_rub_custom", "bal_star_custom"):
@@ -2408,11 +2495,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except TelegramError: pass
         return
     if st == "search":
-        res = q("SELECT * FROM products WHERE delivery_type IN ('key','file') AND name LIKE ? LIMIT 10", (f"%{txt}%",))
-        if not res: return await update.message.reply_text(t(uid, "search_none"))
-        rows = [[Btn(f"{p['name']} — {rub_amount(p, p['price'])} ₽", callback_data=f"prod:{p['id']}")] for p in res]
-        rows.append(back_row(uid))
-        return await update.message.reply_text("🔍 <b>Результаты поиска:</b>", parse_mode="HTML", reply_markup=Markup(rows))
+        if not txt.strip():
+            return await update.message.reply_text(t(uid, "search_ask"))
+        ctx.user_data.pop("state", None)
+        ctx.user_data["catalog_query"] = txt.strip()[:120]
+        return await section(update, ctx, None)
     if st == "promo":
         p, err = promo_get(txt, uid)
         if err: return await update.message.reply_text(t(uid, err))
@@ -3163,11 +3250,10 @@ async def on_photo(update,ctx):
     if not allowed_admin(update.effective_user.id,st): return
     return await _old_photo(update,ctx)
 
-_old_deliver=deliver_order
 async def deliver_order(ctx,chat_id,o,head=None):
     if o['refunded']: return await send(ctx,chat_id,"Этот заказ возвращён.")
     if o['delivery_type']=="key":
-        await _old_deliver(ctx,chat_id,o,head)
+        await deliver_keys(ctx,chat_id,o,head)
     elif o['delivery_type']=="file":
         file_id=o['key_value']
         if file_id=="Файл": file_id=delivery_data(o).get('file_id')

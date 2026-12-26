@@ -17,6 +17,28 @@ class SimulatedPowerLoss(BaseException):
 
 
 class ShopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_search_unicode_and_literal_symbols(self):
+        shop = self.shop
+        shop.db.execute("UPDATE products SET name='Ключ 100%_A' WHERE id=1")
+        shop.db.executemany("INSERT INTO products(section_id,name,price) VALUES(1,?,1)",
+                            [(f"КЛЮЧ {n}",) for n in range(19)])
+        self.assertEqual(len(shop.browse_products(query="ключ")), 20)
+        self.assertEqual(len(shop.browse_products(query="%_")), 1)
+        self.assertEqual(len(shop.browse_products(1, available=True)), 1)
+        self.ctx.user_data["catalog_query"] = "ключ"
+        await shop.section(self.update, self.ctx, None, 100)
+        self.assertEqual(self.ctx.user_data["catalog_back"][0], "browse:find:0:2")
+        self.assertIn("3 / 3", shop.show.await_args.args[2])
+        await shop.product(self.update, self.ctx, 1)
+        self.assertEqual(shop.show.await_args.args[3][-1][0].callback_data, "browse:find:0:2")
+
+    def test_inventory_matches_real_delivery_type(self):
+        shop = self.shop
+        shop.db.execute("INSERT INTO products(id,section_id,name,delivery_type) VALUES(2,1,'File','file')")
+        shop.db.executemany("INSERT INTO keys(product_id,value,kind,bad) VALUES(?,?,?,?)",
+                            [(1,"wrong","file:1",0),(2,"text","text",0),(2,"ok","file:2",0),(2,"bad","file:3",1)])
+        self.assertEqual({row["id"]: row["remaining"] for row in shop.browse_products(1)}, {1:3,2:1})
+
     async def test_long_product_names_keep_price_and_stock(self):
         label = self.shop.product_label("Очень длинное название " * 15, "1299 ₽ (5 шт.)")
         self.assertLessEqual(len(label),60)

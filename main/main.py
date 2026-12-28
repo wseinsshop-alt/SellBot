@@ -817,25 +817,41 @@ def navigation(page, pages, prefix):
     return [buttons] if buttons else []
 
 
+# Match stock() for text keys and files. Only items ready for delivery count.
+AVAILABLE_UNITS = """k.product_id=p.id AND k.sold_to IS NULL AND k.bad=0
+                     AND ((p.delivery_type='file') = (COALESCE(k.kind,'text') LIKE 'file:%'))"""
+
+
+def saved_buttons(uid):
+    en = lang_of(uid) == "en"
+    return [Btn("♥ Favorites" if en else "♥ Избранное", callback_data="ext:favorites", style="primary"),
+            Btn("🔔 Restock alerts" if en else "🔔 Жду товар", callback_data="browse:alerts:0:0", style="primary")]
+
+
 async def catalog(update, ctx, page=0):
     uid = update.effective_user.id
-    sections = q("""SELECT s.id,s.name,COUNT(p.id) AS total FROM sections s
-                    LEFT JOIN products p ON p.section_id=s.id AND p.delivery_type IN ('key','file')
-                    GROUP BY s.id ORDER BY s.id""")
+    en = lang_of(uid) == "en"
+    sections = q(f"""SELECT s.id,s.name,COUNT(p.id) AS total,
+                     SUM(EXISTS(SELECT 1 FROM keys k WHERE {AVAILABLE_UNITS})) AS available
+                     FROM sections s LEFT JOIN products p
+                     ON p.section_id=s.id AND p.delivery_type IN ('key','file')
+                     GROUP BY s.id ORDER BY s.id""")
     if not sections:
-        return await show(update, ctx, t(uid, "cat_empty"), [back_row(uid)],
+        return await show(update, ctx, t(uid, "cat_empty"), [saved_buttons(uid), back_row(uid)],
                           photo=pic(uid, "cat_empty") or pic(uid, "catalog_text"))
     visible, page, pages = browse_page(sections, page)
-    rows = [[Btn(f"{short_name(s['name'], 48)} · {s['total']}", callback_data=f"sec:{s['id']}")] for s in visible]
+    rows = [[Btn(f"{short_name(s['name'], 42)} · {s['available']}/{s['total']}",
+                 callback_data=f"sec:{s['id']}", style="success" if s["available"] else "primary")]
+            for s in visible]
     rows += navigation(page, pages, "catalog")
-    rows += [[Btn(t(uid, "b_search"), callback_data="search")], back_row(uid)]
-    text = t(uid, "catalog_text")
+    rows += [saved_buttons(uid), [Btn(t(uid, "b_search"), callback_data="search"), *back_row(uid)]]
+    text = t(uid, "catalog_text") + "\n\n" + ("In stock / total" if en else "В наличии / всего")
     if pages > 1:
-        text += f"\n\n{page+1} / {pages}"
+        text += f"   ·   {page+1} / {pages}"
     await show(update, ctx, text, rows, photo=pic(uid, "catalog_text"))
 
 
-def browse_products(sid=None, query="", available=False):
+def browse_products(sid=None, query="", available=False, *, collection=None, uid=None):
     # Literal case-insensitive search also works for Cyrillic, % and _.
     conditions = ["p.delivery_type IN ('key','file')"]
     args = []
@@ -845,19 +861,35 @@ def browse_products(sid=None, query="", available=False):
     if query:
         conditions.append("instr(shop_fold(p.name), ?) > 0")
         args.append(query.casefold())
-    return q("""SELECT p.*,COUNT(k.id) AS remaining FROM products p
-                LEFT JOIN keys k ON k.product_id=p.id AND k.sold_to IS NULL AND k.bad=0
-                  AND ((p.delivery_type='file') = (COALESCE(k.kind,'text') LIKE 'file:%'))
+    if collection is not None:
+        table = {"saved": "favorites", "alerts": "restock_subs"}[collection]
+        conditions.append(f"EXISTS (SELECT 1 FROM {table} f WHERE f.user_id=? AND f.product_id=p.id)")
+        args.append(uid)
+    return q(f"""SELECT p.id,p.name,p.price,p.price_rub,COUNT(k.id) AS remaining FROM products p
+                LEFT JOIN keys k ON {AVAILABLE_UNITS}
                 WHERE """ + " AND ".join(conditions) + """
                 GROUP BY p.id """ + ("HAVING COUNT(k.id)>0 " if available else "") +
              "ORDER BY p.pinned DESC,p.sort_order ASC,p.id DESC", tuple(args))
 
 
-async def section(update, ctx, sid, page=0, available=False):
+def browse_route(target, available, order):
+    # Preserve bookmarks and inline keyboards from previous releases.
+    route = f"browse:{target}:{int(available)}"
+    return route if order == "default" else f"{route}:{order}"
+
+
+async def section(update, ctx, sid, page=0, available=False, *, collection=None, order="default"):
     uid = update.effective_user.id
     en = lang_of(uid) == "en"
     photo = None
-    if sid is None:
+    target = collection or (sid if sid is not None else "find")
+    query = ""
+    if collection:
+        title = ("♥ Favorites" if en else "♥ Избранное") if collection == "saved" else (
+            "🔔 Restock alerts" if en else "🔔 Жду товар")
+        title = f"<b>{title}</b>"
+        back = "prof"
+    elif sid is None:
         query = ctx.user_data.get("catalog_query", "")
         if not query:
             return await show(update, ctx, t(uid, "search_ask"), [[Btn(t(uid, "b_search"), callback_data="search")], back_row(uid)])
@@ -870,27 +902,59 @@ async def section(update, ctx, sid, page=0, available=False):
         title = f"<b>{esc(s['name'])}</b>"
         if s["description"]:
             title += "\n" + esc(s["description"])
-        photo, query = s["photo"], ""
+        photo = s["photo"]
         pos = one("SELECT COUNT(*) AS n FROM sections WHERE id<?", (sid,))["n"]
         back = f"catalog:{pos // PAGE_SIZE}"
-    products = browse_products(sid, query, available)
+    products = browse_products(sid, query, collection=collection, uid=uid)
+    total = len(products)
+    in_stock = sum(p["remaining"] > 0 for p in products)
+    if available:
+        products = [p for p in products if p["remaining"] > 0]
+    # The default order and price calculation are the same as in the product card.
+    if order in ("asc", "desc"):
+        # Resolve the shared fallback rate once, even for long legacy catalogs.
+        rate = star_rate()
+        products.sort(key=lambda p: rub_amount(p, p["price"], rate=rate), reverse=order == "desc")
+    elif order == "name":
+        products.sort(key=lambda p: (p["name"] or "").casefold())
     visible, page, pages = browse_page(products, page)
-    prefix = f"browse:{sid if sid is not None else 'find'}"
-    route = f"{prefix}:{int(available)}"
+    route = browse_route(target, available, order)
     ctx.user_data["catalog_back"] = (f"{route}:{page}", [p["id"] for p in visible])
     rows = []
     for p in visible:
-        detail = f"{rub_amount(p, p['price'])} ₽ ({stock_txt(p['remaining'])})"
-        rows.append([Btn(product_label(p["name"], detail), callback_data=f"prod:{p['id']}")])
+        n = p["remaining"]
+        stock_label = f"×{n}" if n else ("sold out" if en else "нет")
+        detail = f"{rub_amount(p, p['price'])} ₽ · {stock_label}"
+        rows.append([Btn(product_label(p["name"], detail), callback_data=f"prod:{p['id']}",
+                         style="success" if n else "primary")])
     rows += navigation(page, pages, route)
-    toggle = ("Show all" if en else "Показать все") if available else ("In stock" if en else "В наличии")
-    rows += [[Btn(toggle, callback_data=f"{prefix}:{int(not available)}:0"),
-              Btn(t(uid, "b_search"), callback_data="search")], back_row(uid, back)]
-    count = ("Products" if en else "Товаров") + f" · {len(products)}"
-    if pages > 1:
-        count += f"   |   {page+1} / {pages}"
-    if not visible:
-        count = t(uid, "search_none") if not available else ("Out of stock" if en else "Нет товаров в наличии")
+    labels = {"default": "Default" if en else "Как в каталоге", "asc": "Price ↑" if en else "Цена ↑",
+              "desc": "Price ↓" if en else "Цена ↓", "name": "A → Z" if en else "А → Я"}
+    count = ("In stock" if en else "В наличии") + f" · <b>{in_stock} / {total}</b>"
+    if total:
+        toggle = ("Show all" if en else "Показать все") if available else ("In stock" if en else "В наличии")
+        next_order = {"default": "asc", "asc": "desc", "desc": "name", "name": "default"}[order]
+        rows.append([Btn(toggle, callback_data=browse_route(target, not available, order) + ":0", style="primary"),
+                     Btn("⇅ " + labels[next_order], callback_data=browse_route(target, available, next_order) + ":0", style="primary")])
+        count += "   ·   " + labels[order]
+        if available:
+            count += "\n" + ("Only available products" if en else "Фильтр · только в наличии")
+        if pages > 1:
+            count += "\n" + ("Page" if en else "Страница") + f" {page+1} / {pages}"
+        if not visible:
+            count += "\n\n" + ("No items in stock. Tap Show all." if en else "Товаров в наличии нет. Нажмите «Показать все».")
+    elif collection == "saved":
+        count = "Add items to Favorites from a product card." if en else "Откройте карточку товара и нажмите «В избранное»."
+    elif collection == "alerts":
+        count = ("When an item is sold out, tap Notify me in its card." if en else
+                 "У товара без остатка нажмите «Сообщить о поступлении». Здесь появятся ваши подписки.")
+    else:
+        count = t(uid, "search_none")
+    footer = ([Btn(t(uid, "b_catalog"), callback_data="cat", style="primary")] if collection
+              else [Btn(t(uid, "b_search"), callback_data="search", style="primary")])
+    if total:
+        footer.append(Btn("↻ Refresh" if en else "↻ Обновить", callback_data=f"{route}:{page}", style="primary"))
+    rows.append(footer + back_row(uid, back))
     await show(update, ctx, title + "\n\n" + count, rows, photo=photo)
 
 
@@ -903,32 +967,42 @@ async def product(update, ctx, pid):
     text += t(uid, "p_stock_unl") if n >= UNL else t(uid, "p_stock", n=n)
     avg, rn = rating(pid)
     if rn: text += f"\n⭐ {avg} ({rn})"
-    if p["duration"]: text += f"\n⏳ {p['duration']} дн."
+    en = lang_of(uid) == "en"
+    if p["duration"]: text += f"\n⏳ {p['duration']} " + ("days" if en else "дн.")
     rows = []
     if n > 0:
         rows.append([Btn(t(uid, "b_buy", price=rub_amount(p, p["price"])), callback_data=f"co:{pid}")])
     else:
         text += "\n\n" + t(uid, "p_none")
-        sub = one("SELECT 1 FROM restock_subs WHERE user_id=? AND product_id=?", (uid, pid))
-        rows.append([Btn(t(uid, "b_notify_off" if sub else "b_notify"), callback_data=f"nf:{pid}")])
+    sub = one("SELECT 1 FROM restock_subs WHERE user_id=? AND product_id=?", (uid, pid))
+    if sub:
+        text += "\n" + ("🔔 Restock alert enabled" if en else "🔔 Уведомление включено")
+    if not n or sub:
+        rows.append([Btn(t(uid, "b_notify_off" if sub else "b_notify"), callback_data=f"nf:{pid}:{int(not sub)}")])
     previous, shown = ctx.user_data.get("catalog_back", ("", ()))
     back = previous if pid in shown else f"sec:{p['section_id']}"
-    rows.append([Btn("❤️ Favorites" if lang_of(uid) == "en" else "❤️ Избранное", callback_data=f"ext:favorite:{pid}")])
+    saved = one("SELECT 1 FROM favorites WHERE user_id=? AND product_id=?", (uid, pid))
+    save_label = ("♥ Remove" if en else "♥ Убрать из избранного") if saved else ("♡ Save" if en else "♡ В избранное")
+    rows.append([Btn(save_label, callback_data=f"ext:favorite:{pid}:{int(not saved)}", style="primary")])
     rows.append([Btn(t(uid, "b_back"), callback_data=back),
                   Btn(t(uid, "b_home"), callback_data="home")])
     await show(update, ctx, text, rows, photo=p["photo"])
 
-async def toggle_notify(update, pid):
+
+async def set_saved_item(update, ctx, pid, collection, desired):
+    # New buttons express the desired state so a repeated tap cannot undo it.
+    # Older buttons without a state retain their original toggle behaviour.
     uid = update.effective_user.id
-    p = one("SELECT id FROM products WHERE id=?", (pid,))
-    if not p:
-        return await alert(update, "Товар не найден")
-    sub = one("SELECT 1 FROM restock_subs WHERE user_id=? AND product_id=?", (uid, pid))
-    if sub:
-        db.execute("DELETE FROM restock_subs WHERE user_id=? AND product_id=?", (uid, pid))
-        return await alert(update, t(uid, "nf_off"))
-    db.execute("INSERT OR IGNORE INTO restock_subs(user_id,product_id) VALUES(?,?)", (uid, pid))
-    return await alert(update, t(uid, "nf_on"))
+    table = {"saved": "favorites", "alerts": "restock_subs"}[collection]
+    if not one("SELECT 1 FROM products WHERE id=? AND delivery_type IN ('key','file')", (pid,)):
+        return await catalog(update, ctx)
+    if desired is None:
+        desired = "0" if one(f"SELECT 1 FROM {table} WHERE user_id=? AND product_id=?", (uid, pid)) else "1"
+    if desired == "0":
+        db.execute(f"DELETE FROM {table} WHERE user_id=? AND product_id=?", (uid, pid))
+    elif collection != "alerts" or not stock(pid):
+        db.execute(f"INSERT OR IGNORE INTO {table}(user_id,product_id) VALUES(?,?)", (uid, pid))
+    return await product(update, ctx, pid)
 
 
 def promo_get(code, uid, payment_id=None):
@@ -1115,10 +1189,13 @@ def platega_ready():
 def pl_methods():
     ids = [int(x) for x in (cfg("platega_methods") or "").split(",") if x.strip().isdigit() and int(x) in PM_IDS]
     return ids or [2, 11]
-def rub_unit(p):
+def rub_unit(p, rate=None):
     if p["price_rub"] and p["price"]: return p["price_rub"] / p["price"]
-    return star_rate()
-def rub_amount(p, final): return 0 if final <= 0 else max(math.ceil(final * rub_unit(p) - 1e-9), 1)
+    return star_rate() if rate is None else rate
+
+
+def rub_amount(p, final, *, rate=None):
+    return 0 if final <= 0 else max(math.ceil(final * rub_unit(p, rate) - 1e-9), 1)
 
 async def platega_post(body):
     m, s = pl_cred()
@@ -1636,7 +1713,7 @@ async def profile(update, ctx):
     ru=lang_of(uid)=="ru"
     rows = [
         [Btn(t(uid, "b_orders"), callback_data="my")],
-        [Btn("❤️ Избранное" if ru else "❤️ Favorites", callback_data="ext:favorites")],
+        saved_buttons(uid),
         [Btn("💳 История баланса" if ru else "💳 Balance history", callback_data="ext:ledger:0")],
         [Btn("💰 Баланс" if ru else "💰 Balance", callback_data="balance"),
          Btn("🎁 Промокод" if ru else "🎁 Promo code", callback_data="profpromo")],
@@ -2176,11 +2253,12 @@ async def _route_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "cat": return await catalog(update, ctx)
     if re.fullmatch(r"catalog:[0-9]{1,9}", d):
         return await catalog(update, ctx, int(d.split(":")[1]))
-    match = re.fullmatch(r"browse:(find|[0-9]{1,18}):([01]):([0-9]{1,9})", d)
+    match = re.fullmatch(r"browse:(find|saved|alerts|[0-9]{1,18}):([01]):(?:(asc|desc|name):)?([0-9]{1,9})", d)
     if match:
-        section_id, available, page = match.groups()
-        return await section(update, ctx, None if section_id == "find" else int(section_id),
-                             int(page), available == "1")
+        target, available, order, page = match.groups()
+        return await section(update, ctx, int(target) if target.isdigit() else None,
+                             int(page), available == "1", collection=target if target in ("saved", "alerts") else None,
+                             order=order or "default")
     if d.startswith("sec:"): return await section(update, ctx, int(d[4:]))
     if d.startswith("prod:"): return await product(update, ctx, int(d[5:]))
     if d.startswith("co:"): return await checkout_start(update, ctx, int(d[3:]))
@@ -2237,7 +2315,11 @@ async def _route_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lg = "en" if lang_of(uid) == "ru" else "ru"
         db.execute("UPDATE users SET lang=? WHERE id=?", (lg, uid)); LANG[uid] = lg
         return await send_home(update, ctx)
-    if d.startswith("nf:"): return await toggle_notify(update, int(d[3:]))
+    if d.startswith("nf:"):
+        match = re.fullmatch(r"nf:([0-9]{1,18})(?::([01]))?", d)
+        if not match:
+            raise ValueError()
+        return await set_saved_item(update, ctx, int(match[1]), "alerts", match[2])
 
     if d == "adm":
         if not is_admin(uid): return await alert(update, "⛔")
@@ -3105,7 +3187,9 @@ def adm_rows(uid):
 
 _old_on_cb = on_cb
 async def on_cb(update, ctx):
-    d = update.callback_query.data or ""
+    d = update.callback_query.data
+    if not isinstance(d, str):
+        return await _old_on_cb(update, ctx)
     uid = update.effective_user.id
     admin_action = d.startswith(("adm", "cfg_", "apbad:", "ext:config", "ext:type", "ext:setup",
                                 "ext:threshold", "ext:roles", "ext:role:",
@@ -3127,17 +3211,12 @@ async def extension_callback(update, ctx, d, uid):
     action = parts[1]
     if action == "purchases": return await my_orders(update,ctx,max(0,int(parts[2])))
     if action == "favorite":
-        pid = int(parts[2])
-        if not one("SELECT id FROM products WHERE id=?", (pid,)): return await alert(update, "Товар удалён")
-        if one("SELECT 1 FROM favorites WHERE user_id=? AND product_id=?", (uid,pid)):
-            db.execute("DELETE FROM favorites WHERE user_id=? AND product_id=?", (uid,pid))
-            return await alert(update, "Убрано из избранного")
-        db.execute("INSERT INTO favorites VALUES(?,?)", (uid,pid))
-        return await alert(update, "Добавлено в избранное ❤️")
-    if action == "favorites":
-        rows = [[Btn(p["name"][:60], callback_data=f"prod:{p['id']}")] for p in q(
-            "SELECT p.* FROM products p JOIN favorites f ON f.product_id=p.id WHERE f.user_id=? AND p.delivery_type IN ('key','file') LIMIT 50", (uid,))]
-        return await show(update, ctx, "❤️ Избранное" if rows else "Пока ничего нет — добавьте товар из его карточки.", rows+[back_row(uid,"prof")])
+        match = re.fullmatch(r"ext:favorite:([0-9]{1,18})(?::([01]))?", d)
+        if not match:
+            raise ValueError()
+        return await set_saved_item(update, ctx, int(match[1]), "saved", match[2])
+    if d == "ext:favorites":
+        return await section(update, ctx, None, collection="saved")
     if action in ("ledger", "audit"):
         page = max(0,int(parts[2])); size = 10
         if action == "ledger":

@@ -17,6 +17,106 @@ class SimulatedPowerLoss(BaseException):
 
 
 class ShopTests(unittest.IsolatedAsyncioTestCase):
+    async def open_catalog_action(self, data):
+        self.update.callback_query = SimpleNamespace(
+            from_user=self.update.effective_user, data=data, answer=AsyncMock())
+        self.shop.show.reset_mock()
+        await self.shop.on_cb(self.update, self.ctx)
+        self.shop.show.assert_awaited_once()
+        text, rows = self.shop.show.await_args.args[2:4]
+        buttons = {button.callback_data: button.text for row in rows for button in row}
+        self.assertTrue(all(0 < len(key.encode()) <= 64 for key in buttons))
+        return text, buttons
+
+    async def test_saved_list_is_paginated_and_private(self):
+        shop = self.shop
+        shop.db.executemany("INSERT INTO products(id,section_id,name,price) VALUES(?,1,?,1)",
+                            [(n, f"Набор {n}") for n in range(2, 60)])
+        shop.db.executemany("INSERT INTO favorites VALUES(1,?)", [(n,) for n in range(1, 58)])
+        shop.db.execute("INSERT INTO favorites VALUES(2,58)")
+        shop.db.execute("UPDATE products SET delivery_type='old' WHERE id=2")
+        text, buttons = await self.open_catalog_action("ext:favorites")
+        self.assertIn("1 / 56", text)
+        self.assertIn("1 / 7", text)
+        self.assertIn("browse:saved:0:1", buttons)
+        self.assertNotIn("prod:58", buttons)
+        _, buttons = await self.open_catalog_action("browse:saved:0:99")
+        self.assertIn("prod:1", buttons)
+        _, buttons = await self.open_catalog_action("prod:1")
+        self.assertIn("browse:saved:0:6", buttons)
+        self.assertIn("ext:favorite:1:0", buttons)
+        await self.open_catalog_action("ext:favorite:1:0")
+        await self.open_catalog_action("ext:favorite:1:0")
+        self.assertIsNone(shop.one("SELECT 1 FROM favorites WHERE user_id=1 AND product_id=1"))
+        self.assertTrue(shop.one("SELECT 1 FROM favorites WHERE user_id=2 AND product_id=58"))
+
+    async def test_save_and_alert_buttons_are_idempotent_and_support_old_menus(self):
+        shop = self.shop
+        shop.db.execute("INSERT INTO products(id,section_id,name,price) VALUES(2,1,'<А & Б>',17)")
+        for _ in range(2):
+            text, buttons = await self.open_catalog_action("nf:2:1")
+            self.assertIn("&lt;А &amp; Б&gt;", text)
+            self.assertIn("nf:2:0", buttons)
+            _, buttons = await self.open_catalog_action("ext:favorite:2:1")
+            self.assertIn("ext:favorite:2:0", buttons)
+        _, buttons = await self.open_catalog_action("browse:alerts:0:0")
+        self.assertIn("prod:2", buttons)
+        _, buttons = await self.open_catalog_action("prod:2")
+        self.assertIn("browse:alerts:0:0", buttons)
+        await self.open_catalog_action("nf:2")
+        await self.open_catalog_action("ext:favorite:2")
+        self.assertFalse(shop.q("SELECT * FROM restock_subs"))
+        self.assertFalse(shop.q("SELECT * FROM favorites"))
+        await self.open_catalog_action("nf:1:1")
+        self.assertFalse(shop.q("SELECT * FROM restock_subs"))
+        self.assertFalse(shop.q("SELECT * FROM payments"))
+        self.assertEqual(shop.balance(1), 40)
+        self.assertEqual(shop.stock(1), 3)
+        shop.platega_post.assert_not_awaited()
+        shop.platega_get.assert_not_awaited()
+
+    async def test_sorting_in_search_preserves_filter_price_and_return_path(self):
+        shop = self.shop
+        shop.db.execute("UPDATE products SET name='Пакет Ф' WHERE id=1")
+        shop.db.executemany("INSERT INTO products(id,section_id,name,price,price_rub) VALUES(?,1,?,?,?)",
+                            [(2, "Пакет А", 50, 0), (3, "Пакет Б", 10, 300), (4, "Другое", 1, 1)])
+        shop.db.execute("INSERT INTO keys(product_id,value) VALUES(2,'STOCK')")
+        self.ctx.user_data["catalog_query"] = "пакет"
+        _, buttons = await self.open_catalog_action("browse:find:0:asc:0")
+        self.assertEqual([k for k in buttons if k.startswith("prod:")], ["prod:2","prod:1","prod:3"])
+        self.assertIn("85 ₽", buttons["prod:2"])
+        self.assertIn("browse:find:1:asc:0", buttons)
+        _, buttons = await self.open_catalog_action("browse:find:1:desc:0")
+        self.assertEqual([k for k in buttons if k.startswith("prod:")], ["prod:1","prod:2"])
+        _, buttons = await self.open_catalog_action("prod:2")
+        self.assertIn("browse:find:1:desc:0", buttons)
+        _, buttons = await self.open_catalog_action("browse:find:0:name:0")
+        self.assertEqual([k for k in buttons if k.startswith("prod:")], ["prod:2","prod:3","prod:1"])
+        self.assertIn("browse:find:0:0", buttons)
+        _, buttons = await self.open_catalog_action("browse:find:0:0")
+        self.assertEqual([k for k in buttons if k.startswith("prod:")], ["prod:3","prod:2","prod:1"])
+
+    async def test_availability_counts_products_not_keys_and_handles_empty_english_screens(self):
+        shop = self.shop
+        shop.LANG[1] = "en"
+        shop.db.execute("INSERT INTO sections(id,name) VALUES(2,'empty')")
+        shop.db.execute("INSERT INTO products(id,section_id,name,delivery_type) VALUES(2,1,'file','file')")
+        shop.db.executemany("INSERT INTO keys(product_id,value,kind,bad) VALUES(2,?,?,?)",
+                            [("text","text",0),("bad","file:1",1)])
+        _, buttons = await self.open_catalog_action("cat")
+        self.assertIn("1/2", buttons["sec:1"])
+        self.assertIn("0/0", buttons["sec:2"])
+        self.assertIn("Restock alerts", buttons["browse:alerts:0:0"])
+        text, _ = await self.open_catalog_action("ext:favorites")
+        self.assertIn("Add items", text)
+        shop.db.execute("INSERT INTO favorites VALUES(1,2)")
+        text, buttons = await self.open_catalog_action("browse:saved:1:0")
+        self.assertIn("No items in stock", text)
+        self.assertIn("Show all", buttons["browse:saved:0:0"])
+        shop.db.execute("INSERT INTO keys(product_id,value,kind) VALUES(2,'asset','file:2')")
+        _, buttons = await self.open_catalog_action("cat")
+        self.assertIn("2/2", buttons["sec:1"])
+
     async def test_catalog_search_unicode_and_literal_symbols(self):
         shop = self.shop
         shop.db.execute("UPDATE products SET name='Ключ 100%_A' WHERE id=1")

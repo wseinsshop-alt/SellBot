@@ -20,4 +20,34 @@ if bash install.sh --preview --invalid >/dev/null 2>&1; then exit 1; fi
 while IFS= read -r line; do
   [[ $line == '  sudo '* || $line == '  ssh '* || ${#line} -le 28 ]]
 done <<<"$compact"
+# Exercise the public CLI without connecting to the host's systemd.
+(
+  mock_dir=$(mktemp -d)
+  trap 'rm -rf -- "$mock_dir"' EXIT
+  export PATH="$mock_dir:$PATH"
+  cat > "$mock_dir/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[[ $2 == *.service ]] || exit 91
+case $1 in
+  is-active) echo "${MOCK_STATE:-active}" ;;
+  is-enabled) echo enabled ;;
+  start|restart|stop) echo "action $*" ;;
+  *) exit 92 ;;
+esac
+STUB
+  printf '%s\n' '#!/usr/bin/env bash' 'echo "logs $*"' > "$mock_dir/journalctl"
+  chmod +x "$mock_dir/"*
+  [[ $(bash install.sh --status) == *'shop-bot.service'*'active'*'enabled'* ]]
+  if MOCK_STATE=inactive bash install.sh --status >/dev/null; then exit 1; fi
+  [[ $(bash install.sh --logs) == 'logs -u shop-bot.service -n 50 --no-pager' ]]
+  for verb in start stop restart; do
+    [[ $(bash install.sh "--$verb") == "action $verb shop-bot.service" ]]
+  done
+  if bash install.sh --stop --start >/dev/null 2>&1; then exit 1; fi
+  switched=$(printf '6\n2\n2\n0\n' | bash install.sh --menu)
+  [[ $switched == *'logs -u h1reward.service -n 50 --no-pager'* ]]
+  result=$(printf '4\nno\n5\nда\n0\n' | bash install.sh --menu)
+  [[ $result != *'action stop'* && $result == *'action restart shop-bot.service'* ]]
+)
+
 echo 'SellBot · проверка установщика пройдена'

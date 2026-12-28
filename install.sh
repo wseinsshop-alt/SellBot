@@ -127,6 +127,65 @@ next_steps() {
   commands
 }
 
+# These actions never enter the installer or download dependencies.
+service_status() {
+  local unit=$1 state boot
+  state=$(systemctl is-active "$unit") || state=${state:-unknown}
+  boot=$(systemctl is-enabled "$unit") || boot=${boot:-unknown}
+  printf '  %-24s %s · автозапуск %s\n' "$unit" "$state" "$boot"
+  [[ $state == active ]]
+}
+
+service_menu() {
+  local unit=$1 choice action answer i
+  local -a projects=(AutoReward H1Reward SellBot FunPay VPN-Watch AI-Chat)
+  local -a units=(rust404promo h1reward shop-bot funpay-pulse vpn-watch ai-chat)
+  while true; do
+    printf '\n'
+    service_status "$unit" || :
+    printf '%s\n' '  1  Обновить статус    2  Журнал' \
+      '  3  Запустить          4  Остановить' \
+      '  5  Перезапустить      6  Выбрать службу' '  0  Выход'
+    printf '  Выбор › '
+    IFS= read -r choice || return 0
+    case "$choice" in
+      0) return 0 ;;
+      1) continue ;;
+      2) journalctl -u "$unit" -n 50 --no-pager || printf '  Журнал недоступен.\n'; continue ;;
+      3) action=start ;;
+      4) action=stop ;;
+      5) action=restart ;;
+      6)
+        for i in "${!units[@]}"; do
+          printf '  %d  %-12s ' "$((i+1))" "${projects[i]}"
+          service_status "${units[i]}.service" 2>/dev/null || :
+        done
+        printf '  Номер службы (0 — назад) › '
+        IFS= read -r choice || return 0
+        if [[ $choice =~ ^[1-6]$ ]]; then unit="${units[choice-1]}.service"; fi
+        continue ;;
+      *) printf '  Выберите пункт от 0 до 6.\n'; continue ;;
+    esac
+    printf '  %s · %s — введите «да» для подтверждения › ' "$unit" "$action"
+    IFS= read -r answer || return 0
+    [[ $answer == да ]] || continue
+    systemctl "$action" "$unit" || printf '  Действие не выполнено. Проверьте журнал.\n' >&2
+  done
+}
+
+case ${1:-} in
+  --menu|--status|--logs|--start|--stop|--restart)
+    [[ $# == 1 ]] || fail 'Используйте одну команду управления.'
+    unit_name=shop-bot.service
+    case "$1" in
+      --status) service_status "$unit_name" ;;
+      --logs) journalctl -u "$unit_name" -n 50 --no-pager ;;
+      --menu) service_menu "$unit_name" ;;
+      *) systemctl "${1#--}" "$unit_name" ;;
+    esac
+    exit 0 ;;
+esac
+
 case "${1:-}" in
   --preview)
     [[ $# == 1 ]] || fail 'Используйте --preview отдельно.'
@@ -137,6 +196,9 @@ case "${1:-}" in
     next_steps
     exit 0 ;;
   --help|-h)
+    printf '%s\n' '  sudo bash install.sh --menu  Управление службами VPS' \
+      '  --status  Состояние службы и автозапуск    --logs  Последние 50 строк журнала' \
+      '  --start   Запустить    --stop  Остановить    --restart  Перезапустить'
     printf '%s\n' 'SellBot  /  Магазин в Telegram' '  sudo bash install.sh' '  При обновлении сохраняются токен и список владельцев.' \
       '  bash install.sh --preview    Пример без установки и без root' \
       '  INSTALL_VERBOSE=1            Полный вывод установки пакетов' \
@@ -221,6 +283,8 @@ task 'Установка библиотек Python' "$release/.venv/bin/python" 
 "$release/.venv/bin/python" -m py_compile "$release/main.py" "$release/main/main.py"
 "$release/.venv/bin/python" -c 'import telegram, httpx, sqlite3, ssl, apscheduler'
 chmod 755 /opt/sellbot "$RELEASE_ROOT"
+# Keep the management entry point outside the service user’s writable tree.
+install -m 0644 "$release/install.sh" /opt/sellbot/install.sh
 chown -R shopbot:shopbot "$release"
 
 was_active=0
